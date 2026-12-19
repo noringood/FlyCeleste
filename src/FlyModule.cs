@@ -25,6 +25,8 @@ public sealed class FlyModule : EverestModule {
     private readonly int[] spikeHistory = new int[72];
     private readonly SpeedMoves speedMoves = new();
     private readonly PlatformVision platforms = new();
+    private SpringTarget? springTarget;
+    private int springBounces;
     private readonly HashSet<string> visited = new(StringComparer.Ordinal);
     private readonly KeyboardState[] motorStates = Enumerable.Range(0, 128)
         .Select(mask => new KeyboardState(MotorKeys.Where((_, i) => (mask & (1 << i)) != 0).ToArray())).ToArray();
@@ -76,6 +78,7 @@ public sealed class FlyModule : EverestModule {
         On.Celeste.Level.Update += LevelUpdate;
         On.Celeste.Level.CompleteArea_bool_bool_bool += Complete;
         On.Celeste.Player.Die += PlayerDie;
+        On.Celeste.Spring.OnCollide += SpringCollide;
         On.Celeste.PlayerDeadBody.End += DeathBodyEnd;
         On.Celeste.Level.DoScreenWipe += DeathScreenWipe;
         On.Celeste.Player.SuperJump += SuperJump;
@@ -92,6 +95,7 @@ public sealed class FlyModule : EverestModule {
         On.Celeste.Level.Update -= LevelUpdate;
         On.Celeste.Level.CompleteArea_bool_bool_bool -= Complete;
         On.Celeste.Player.Die -= PlayerDie;
+        On.Celeste.Spring.OnCollide -= SpringCollide;
         On.Celeste.PlayerDeadBody.End -= DeathBodyEnd;
         On.Celeste.Level.DoScreenWipe -= DeathScreenWipe;
         On.Celeste.Player.SuperJump -= SuperJump;
@@ -257,6 +261,8 @@ public sealed class FlyModule : EverestModule {
         move = previousMove = Move.None;
         speedMoves.Reset(all: true);
         platforms.Reset(all: true);
+        springTarget = null;
+        springBounces = 0;
         frames = spikeIndex = spikeSamples = nextTechniqueFrame = 0;
         reset = complete = stopAfterRoomLoad = false;
     }
@@ -441,6 +447,15 @@ public sealed class FlyModule : EverestModule {
         else orig(body);
     }
 
+    private void SpringCollide(On.Celeste.Spring.orig_OnCollide orig, Spring spring, Player player) {
+        Vector2 before = player.Speed;
+        orig(spring, player);
+        if (player.Scene is not Level level || !Controls(level) || player.Speed == before) return;
+        Vector2 launch = SpringVision.LaunchDirection(spring.Orientation);
+        if (launch.X == 0 ? launch.Y < 0 && player.Speed.Y <= -180 : launch.X * player.Speed.X >= 235)
+            springBounces++;
+    }
+
     private void DeathScreenWipe(On.Celeste.Level.orig_DoScreenWipe orig, Level level, bool wipeIn, Action? after, bool hiresSnow) {
         if (level != noDeathWipe) {
             orig(level, wipeIn, after, hiresSnow);
@@ -577,6 +592,7 @@ public sealed class FlyModule : EverestModule {
             goal = ExitGoal(level);
             navigation = null;
             platforms.Reset();
+            springTarget = null;
         }
         if (player == null || player.Dead) {
             if (learner.Active) {
@@ -652,7 +668,8 @@ public sealed class FlyModule : EverestModule {
             replans++;
         }
         Observe(player, delta, state);
-        platforms.Observe(player, delta, sensors.AsSpan(FlyNetwork.TerrainSensors));
+        platforms.Observe(player, delta, sensors.AsSpan(FlyNetwork.TerrainSensors, FlyNetwork.PlatformSensors));
+        springTarget = SpringVision.Observe(level, player, delta, sensors.AsSpan(FlyNetwork.TerrainSensors + FlyNetwork.PlatformSensors));
         bool movingIntoWall = (move.HasFlag(Move.Left) && sensors[6] > 0) || (move.HasFlag(Move.Right) && sensors[7] > 0);
         if (movingIntoWall && !move.HasFlag(Move.Grab) && MathF.Abs(player.X - decisionPosition.X) < 2) {
             learner.RegisterBlockedAction();
@@ -801,6 +818,12 @@ public sealed class FlyModule : EverestModule {
                 if (plan.Wait == 0 && MatchesLanding(candidate, player, plan)) value += 3.4f;
                 else if (plan.Wait > 0 && candidate == Move.None) value += 2.5f;
             }
+            if (springTarget is { Useful: true } spring) {
+                if (MathF.Abs(spring.Offset.X) > 5 && heading.X == MathF.Sign(spring.Offset.X) && !dash) value += .65f;
+                if (spring.Launch.X == 0 && MathF.Abs(spring.Offset.X) <= 7 && spring.Offset.Y >= 0 && candidate == Move.None && player.Speed.Y >= 0)
+                    value += .75f;
+                if (spring.Offset.Y < -8 && jump && !dash && player.OnGround(2)) value += .5f;
+            }
             prior[i] = value;
         }
     }
@@ -891,7 +914,8 @@ public sealed class FlyModule : EverestModule {
             ChapterPractice? chapterRun = owner.chapterPractice;
             bool timed = run != null || chapterRun != null;
             bool showPlatform = owner.platforms.Visible || owner.platforms.HasCommitment || owner.platforms.Landings > 0;
-            int height = 255 + (timed ? 29 : 0) + (showPlatform ? 24 : 0);
+            bool showSpring = owner.springTarget != null || owner.springBounces > 0;
+            int height = 280 + (timed ? 29 : 0) + (showPlatform ? 24 : 0) + (showSpring ? 24 : 0);
             var mint = new Color(149, 240, 183);
             Draw.Rect(left, top, width, height, new Color(10, 20, 27) * .92f);
             Draw.Rect(left, top, 4, height, mint);
@@ -921,15 +945,19 @@ public sealed class FlyModule : EverestModule {
             }
             int brainY = top + (timed ? 150 : 121);
             Text($"BRAIN   {network.ActiveNeurons}/{network.Neurons} ACTIVE   {network.Spikes} SPIKES", left + 17, brainY, .47f, mint);
+            Text($"MOVEMENT READOUT {network.ReadoutNeurons} NEURONS", left + 17, brainY + 23, .43f, mint);
             string tech = !owner.techniquesEnabled ? "OFF" : !learner.ClearedCurrentRoom ? "AFTER CLEAR" : owner.speedMoves.Last?.ToString().ToUpperInvariant() ?? "ON";
-            Text($"TECH {tech}   BOOSTS {owner.speedMoves.Landed}   CTRL+T", left + 17, brainY + 24, .45f, mint);
+            Text($"TECH {tech}   BOOSTS {owner.speedMoves.Landed}   CTRL+T", left + 17, brainY + 48, .45f, mint);
             string memory = owner.saveFailed ? "SAVE ERROR" : $"MEMORY {learner.ArchivedCells}   SHARED {learner.SharedUpdates}";
-            Text(memory, left + 17, brainY + 48, .45f, owner.saveFailed ? Color.OrangeRed : Color.White);
+            Text(memory, left + 17, brainY + 72, .45f, owner.saveFailed ? Color.OrangeRed : Color.White);
             if (showPlatform) {
                 string status = owner.platforms.HasCommitment ? "IN FLIGHT" : owner.platforms.Target is { } plan
                     ? plan.Wait > 0 ? "WAIT" : "JUMP WINDOW" : "TRACKING";
-                Text($"PLATFORM {status}   LANDED {owner.platforms.Landings}", left + 17, brainY + 72, .45f, mint);
+                Text($"PLATFORM {status}   LANDED {owner.platforms.Landings}", left + 17, brainY + 96, .45f, mint);
             }
+            if (showSpring)
+                Text($"SPRING {owner.springTarget?.Direction ?? "--"}   BOUNCES {owner.springBounces}", left + 17,
+                    brainY + (showPlatform ? 120 : 96), .45f, mint);
             int chartX = left + 17, chartY = top + height - 14;
             Draw.Rect(chartX, chartY - 40, 504, 40, new Color(27, 46, 51));
             int peak = 1;

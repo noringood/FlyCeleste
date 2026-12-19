@@ -49,9 +49,9 @@ internal sealed class SharedSkills {
     internal static SharedSkills Load(string file) {
         if (!File.Exists(file)) return new SharedSkills();
         var skills = JsonSerializer.Deserialize<SharedSkills>(File.ReadAllText(file));
-        if (skills == null || skills.Weights.Length != Training.Actions.Length * FlyNetwork.Features ||
-            skills.Weights.Any(weight => !float.IsFinite(weight)))
+        if (skills == null)
             throw new InvalidDataException("Invalid FlyCeleste shared skills file.");
+        skills.Weights = Training.UpgradeWeights(skills.Weights);
         return skills;
     }
 
@@ -134,14 +134,8 @@ internal sealed class Training {
             foreach (RoomMemory learned in Rooms.Values) learned.Attempts = 0;
         }
         foreach (RoomMemory room in Rooms.Values) {
-            if (room.Weights.Length == OriginalActionCount * FlyNetwork.Features) {
-                var expanded = new float[Actions.Length * FlyNetwork.Features];
-                room.Weights.CopyTo(expanded, 0);
-                room.Weights = expanded;
-            }
-            if (room.Weights.Length != Actions.Length * FlyNetwork.Features ||
-                room.Weights.Any(value => !float.IsFinite(value)) ||
-                room.Routes.Values.Any(route => route.Length > 800 || route.Any(action => action >= Actions.Length)))
+            room.Weights = UpgradeWeights(room.Weights);
+            if (room.Routes.Values.Any(route => route.Length > 800 || route.Any(action => action >= Actions.Length)))
                 throw new InvalidDataException("Invalid FlyCeleste learning file.");
         }
         foreach (ExplorationMemory saved in Rooms.Values.SelectMany(room => room.Exploration.Values)) {
@@ -155,6 +149,19 @@ internal sealed class Training {
         RestoredCells = Rooms.Values.Sum(room => room.Exploration.Values.Sum(saved => saved.Cells.Count));
         progress.Runs++;
         TotalAttempts = Rooms.Values.Sum(room => room.Attempts);
+    }
+
+    internal static float[] UpgradeWeights(float[]? weights) {
+        if (weights == null || weights.Any(value => !float.IsFinite(value)))
+            throw new InvalidDataException("Invalid FlyCeleste movement weights.");
+        if (weights.Length == Actions.Length * FlyNetwork.Features) return weights;
+        if (weights.Length != Actions.Length * FlyNetwork.LegacyFeatures &&
+            weights.Length != OriginalActionCount * FlyNetwork.LegacyFeatures)
+            throw new InvalidDataException("Unsupported FlyCeleste movement weight dimensions.");
+        var expanded = new float[Actions.Length * FlyNetwork.Features];
+        for (int action = 0; action < weights.Length / FlyNetwork.LegacyFeatures; action++)
+            Array.Copy(weights, action * FlyNetwork.LegacyFeatures, expanded, action * FlyNetwork.Features, FlyNetwork.LegacyFeatures);
+        return expanded;
     }
 
     internal void Begin(string room, string spawn, bool exploreKnown = true) {

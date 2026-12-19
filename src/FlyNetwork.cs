@@ -5,8 +5,12 @@ namespace FlyCeleste;
 
 internal sealed class FlyNetwork {
     internal const int TerrainSensors = 18;
-    internal const int Sensors = TerrainSensors + 6;
-    internal const int Features = 65;
+    internal const int PlatformSensors = 6;
+    internal const int SpringSensors = 5;
+    internal const int Sensors = TerrainSensors + PlatformSensors + SpringSensors;
+    internal const int NeuronCount = 256;
+    internal const int LegacyFeatures = 65;
+    internal const int Features = NeuronCount + 1;
     private const int Stimulated = 96;
     private readonly int count;
     private readonly int[] source, target;
@@ -16,6 +20,7 @@ internal sealed class FlyNetwork {
     private readonly int[] refractory, outputs;
     private readonly float[,] encoder;
     internal int Neurons => count;
+    internal int ReadoutNeurons => outputs.Length;
     internal int Connections => source.Length;
     internal int Spikes { get; private set; }
     internal int ActiveNeurons { get; private set; }
@@ -26,7 +31,7 @@ internal sealed class FlyNetwork {
             throw new InvalidDataException("Expected FlyWire graph FLY1.");
         count = reader.ReadInt32();
         int links = reader.ReadInt32();
-        if (count != 256 || links < 1 || links > count * count)
+        if (count != NeuronCount || links < 1 || links > count * count)
             throw new InvalidDataException("Invalid FlyWire graph dimensions.");
         for (int i = 0; i < count; i++)
             reader.ReadInt64(); // Original FlyWire root IDs, retained for attribution and provenance.
@@ -52,15 +57,19 @@ internal sealed class FlyNetwork {
         random.Shuffle(permutation);
         encoder = new float[count, Sensors + 1];
         var platformRandom = new Random(784);
+        var springRandom = new Random(785);
         for (int i = 0; i < Stimulated; i++) {
             int neuron = permutation[i];
             encoder[neuron, Sensors] = 8 + random.NextSingle() * 10;
             for (int sensor = 0; sensor < TerrainSensors; sensor++)
                 encoder[neuron, sensor] = (random.NextSingle() - 0.5f) * 8;
-            for (int sensor = TerrainSensors; sensor < Sensors; sensor++)
+            for (int sensor = TerrainSensors; sensor < TerrainSensors + PlatformSensors; sensor++)
                 encoder[neuron, sensor] = (platformRandom.NextSingle() - 0.5f) * 3;
+            for (int sensor = TerrainSensors + PlatformSensors; sensor < Sensors; sensor++)
+                encoder[neuron, sensor] = (springRandom.NextSingle() - 0.5f) * 3;
         }
-        for (int i = 0; i < outputs.Length; i++) outputs[i] = permutation[i + Stimulated];
+        // The original 64 channels keep their positions so existing weights retain their meaning.
+        for (int i = 0; i < outputs.Length; i++) outputs[i] = permutation[(i + Stimulated) % count];
     }
 
     internal void Reset() {
@@ -69,8 +78,7 @@ internal sealed class FlyNetwork {
         Spikes = ActiveNeurons = 0;
     }
 
-    // One motor decision corresponds to 24 ms of simulated activity. Motor sites receive
-    // their signal from the signed recurrent graph, with no direct sensory stimulation.
+    // One motor decision reads spike counts and membrane voltage across the whole graph.
     internal float[] Encode(ReadOnlySpan<float> sensors) {
         var features = new float[Features];
         features[0] = 1;
