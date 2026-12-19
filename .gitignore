@@ -1,0 +1,7 @@
+bin/
+obj/
+refs/
+Saves/
+__pycache__/
+*.zip
+*.user
