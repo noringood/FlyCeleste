@@ -24,6 +24,7 @@ public sealed class FlyModule : EverestModule {
     private readonly float[] prior = new float[Training.Actions.Length];
     private readonly int[] spikeHistory = new int[72];
     private readonly SpeedMoves speedMoves = new();
+    private readonly PlatformVision platforms = new();
     private readonly HashSet<string> visited = new(StringComparer.Ordinal);
     private readonly KeyboardState[] motorStates = Enumerable.Range(0, 128)
         .Select(mask => new KeyboardState(MotorKeys.Where((_, i) => (mask & (1 << i)) != 0).ToArray())).ToArray();
@@ -49,7 +50,12 @@ public sealed class FlyModule : EverestModule {
     private Action? restoreMotorInput;
     private Level? currentLevel;
     private Level? departingLevel;
+    private Level? noDeathWipe;
     private Player? episodePlayer;
+    private RoomNavigation? navigation;
+    private Vector2 decisionPosition;
+    private float bestDistance, testFurthestX;
+    private int progressFrame, recoverUntil, replans, testHandoffAfter;
     private Vector2 goal;
     private Rectangle bounds;
     private Move move, previousMove;
@@ -70,6 +76,8 @@ public sealed class FlyModule : EverestModule {
         On.Celeste.Level.Update += LevelUpdate;
         On.Celeste.Level.CompleteArea_bool_bool_bool += Complete;
         On.Celeste.Player.Die += PlayerDie;
+        On.Celeste.PlayerDeadBody.End += DeathBodyEnd;
+        On.Celeste.Level.DoScreenWipe += DeathScreenWipe;
         On.Celeste.Player.SuperJump += SuperJump;
         On.Celeste.Player.SuperWallJump += SuperWallJump;
         Everest.Events.Level.OnTransitionTo += RoomTransition;
@@ -84,6 +92,8 @@ public sealed class FlyModule : EverestModule {
         On.Celeste.Level.Update -= LevelUpdate;
         On.Celeste.Level.CompleteArea_bool_bool_bool -= Complete;
         On.Celeste.Player.Die -= PlayerDie;
+        On.Celeste.PlayerDeadBody.End -= DeathBodyEnd;
+        On.Celeste.Level.DoScreenWipe -= DeathScreenWipe;
         On.Celeste.Player.SuperJump -= SuperJump;
         On.Celeste.Player.SuperWallJump -= SuperWallJump;
         Everest.Events.Level.OnTransitionTo -= RoomTransition;
@@ -140,10 +150,12 @@ public sealed class FlyModule : EverestModule {
                     testCampaignHandoff = Environment.GetEnvironmentVariable("FLYCELESTE_TEST_CAMPAIGN") == "1";
                     testChapterLoop = Environment.GetEnvironmentVariable("FLYCELESTE_TEST_CHAPTER_LOOP") == "1";
                     int.TryParse(Environment.GetEnvironmentVariable("FLYCELESTE_TEST_SAVE_AFTER"), out testSaveAfter);
+                    int.TryParse(Environment.GetEnvironmentVariable("FLYCELESTE_TEST_PROGRESS_AFTER"), out testHandoffAfter);
+                    Enum.TryParse(Environment.GetEnvironmentVariable("FLYCELESTE_TEST_SIDE"), out AreaMode testSide);
                     if (Enum.TryParse(Environment.GetEnvironmentVariable("FLYCELESTE_TEST_TECH"), true, out Technique technique))
                         testTechnique = technique;
                     if (testCampaignHandoff) StartCampaign();
-                    else if (testChapterLoop) StartChapterPractice(new AreaKey(chapter));
+                    else if (testChapterLoop) StartChapterPractice(new AreaKey(chapter, testSide));
                     else Start(chapter);
                 }
             }
@@ -161,6 +173,12 @@ public sealed class FlyModule : EverestModule {
                 self.Exit();
                 break;
             }
+            if (testHandoffAfter > 0 && (training is { Wins: > 0 } || testFrames >= testHandoffAfter)) {
+                Log($"Movement test: {training?.Wins} exits, {training?.Deaths} deaths, {replans} replans, furthest X {testFurthestX:F1}.");
+                Stop("movement test completed");
+                self.Exit();
+                break;
+            }
             if (testBoostVerified) {
                 Stop("speed technique test completed");
                 self.Exit();
@@ -171,6 +189,9 @@ public sealed class FlyModule : EverestModule {
                 if (testMode && training is { Wins: >= 5 }) {
                     Stop("room practice test completed");
                     testWaitForReturn = true;
+                } else if (result == AttemptResult.Death && Engine.Scene is Level deadRoom && deadRoom.Session.Level == run.Name) {
+                    deadRoom.Session = run.RestartSession();
+                    WithoutDeathWipe(deadRoom, deadRoom.Reload);
                 } else QueueLevel(run.NewAttempt());
                 break;
             }
@@ -231,9 +252,11 @@ public sealed class FlyModule : EverestModule {
         visited.Clear();
         currentLevel = null;
         episodePlayer = null;
+        navigation = null;
         spawn = room = "";
         move = previousMove = Move.None;
         speedMoves.Reset(all: true);
+        platforms.Reset(all: true);
         frames = spikeIndex = spikeSamples = nextTechniqueFrame = 0;
         reset = complete = stopAfterRoomLoad = false;
     }
@@ -413,6 +436,27 @@ public sealed class FlyModule : EverestModule {
         return body;
     }
 
+    private void DeathBodyEnd(On.Celeste.PlayerDeadBody.orig_End orig, PlayerDeadBody body) {
+        if (body.Scene is Level level && Controls(level)) WithoutDeathWipe(level, () => orig(body));
+        else orig(body);
+    }
+
+    private void DeathScreenWipe(On.Celeste.Level.orig_DoScreenWipe orig, Level level, bool wipeIn, Action? after, bool hiresSnow) {
+        if (level != noDeathWipe) {
+            orig(level, wipeIn, after, hiresSnow);
+            return;
+        }
+        // Run the normal death callback after the entity update, then suppress its respawn wipe as well.
+        if (after != null) level.OnEndOfFrame += () => WithoutDeathWipe(level, after);
+    }
+
+    private void WithoutDeathWipe(Level level, Action action) {
+        Level? previous = noDeathWipe;
+        noDeathWipe = level;
+        try { action(); }
+        finally { noDeathWipe = previous; }
+    }
+
     private bool EndAttempt(AttemptResult result, int elapsedFrames = 0, float? timeBonus = null) {
         Training learner = training!;
         if (!learner.End(result, spawn, elapsedFrames, timeBonus)) return false;
@@ -476,7 +520,6 @@ public sealed class FlyModule : EverestModule {
             Save();
         } else if (learner.Attempts % 12 == 0) Save();
         episodePlayer = null;
-        currentLevel = null;
         room = "";
         move = previousMove = Move.None;
         reset = false;
@@ -509,6 +552,7 @@ public sealed class FlyModule : EverestModule {
         if (currentLevel != level) {
             currentLevel = level;
             level.Add(new StatusHud(this));
+            level.Add(new ProgressMarkers(this));
         }
         frames++;
         Player? player = level.Tracker.GetEntity<Player>();
@@ -531,6 +575,8 @@ public sealed class FlyModule : EverestModule {
             speedMoves.Reset();
             bounds = level.Bounds;
             goal = ExitGoal(level);
+            navigation = null;
+            platforms.Reset();
         }
         if (player == null || player.Dead) {
             if (learner.Active) {
@@ -541,6 +587,7 @@ public sealed class FlyModule : EverestModule {
             }
             episodePlayer = null;
             speedMoves.Reset();
+            platforms.Reset();
             return Move.None;
         }
         if (level.Transitioning) return Move.None;
@@ -566,7 +613,16 @@ public sealed class FlyModule : EverestModule {
             move = Move.None;
             speedMoves.Reset();
             reset = false;
+            progressFrame = frames;
+            recoverUntil = 0;
+            bestDistance = float.PositiveInfinity;
+            decisionPosition = player.Position;
         }
+        if (testHandoffAfter > 0) testFurthestX = Math.Max(testFurthestX, player.X - bounds.Left);
+        Vector2 toExit = goal - player.BottomCenter;
+        learner.RecordPosition(player.CenterX, player.Bottom, MathF.Abs(toExit.X) + .77f * MathF.Abs(toExit.Y));
+        platforms.Sample(level, frames, Engine.DeltaTime);
+        if (platforms.Steer(player, Engine.DeltaTime) is Move landingMove) return landingMove;
         if (speedMoves.Active) return speedMoves.Next();
         if (remaining-- > 0) return move;
         if (learner.Steps >= 310) {
@@ -578,9 +634,32 @@ public sealed class FlyModule : EverestModule {
             return Move.None;
         }
         Vector2 delta = goal - player.Position;
-        Observe(player, delta, state);
-        SetPrior(player, delta);
         float distance = MathF.Abs(delta.X) + MathF.Abs(delta.Y) * .77f;
+        RoomNavigation? guide = navigation;
+        if (guide == null && !learner.ClearedCurrentRoom && bounds.Width * (long)bounds.Height <= 2_000_000)
+            navigation = guide = new RoomNavigation(player, bounds, goal);
+        if (guide != null && guide.TrySteer(player.Position, out Vector2 local, out float routeDistance)) {
+            distance = routeDistance;
+            if (routeDistance > 24) delta = local;
+        }
+        if (distance + 8 < bestDistance) {
+            bestDistance = distance;
+            progressFrame = frames;
+        } else if (frames - progressFrame >= 96) {
+            learner.Replan();
+            progressFrame = frames;
+            recoverUntil = frames + 56;
+            replans++;
+        }
+        Observe(player, delta, state);
+        platforms.Observe(player, delta, sensors.AsSpan(FlyNetwork.TerrainSensors));
+        bool movingIntoWall = (move.HasFlag(Move.Left) && sensors[6] > 0) || (move.HasFlag(Move.Right) && sensors[7] > 0);
+        if (movingIntoWall && !move.HasFlag(Move.Grab) && MathF.Abs(player.X - decisionPosition.X) < 2) {
+            learner.RegisterBlockedAction();
+            recoverUntil = Math.Max(recoverUntil, frames + 20);
+        }
+        decisionPosition = player.Position;
+        SetPrior(player, delta, frames < recoverUntil);
         float height = bounds.Bottom - player.Y;
         long cell = PackCell(player, state);
         float[] activity = brain!.Encode(sensors);
@@ -588,6 +667,12 @@ public sealed class FlyModule : EverestModule {
         spikeIndex = (spikeIndex + 1) % spikeHistory.Length;
         spikeSamples = Math.Min(spikeHistory.Length, spikeSamples + 1);
         Move chosen = learner.Decide(activity, cell, distance, height, prior, player.Dashes > 0);
+        if (platforms.Target is { Wait: 0 } plan && MatchesLanding(chosen, player, plan) && !previousMove.HasFlag(Move.Jump)) {
+            platforms.Commit(plan);
+            remaining = 0;
+            move = Move.None;
+            return chosen;
+        }
         if (SpeedMoves.IsTechnique(chosen)) {
             nextTechniqueFrame = frames + 72;
             remaining = 0;
@@ -599,7 +684,7 @@ public sealed class FlyModule : EverestModule {
         if (frames % 1800 < 8)
             Log($"Learning {room}, p={player.X:F0},{player.Y:F0}, target={goal.X:F0},{goal.Y:F0}, attempts={learner.Attempts}, steps={learner.Steps}, updates={learner.Updates}, spikes={brain.Spikes}.");
         Move released = Move.None;
-        if (sensors[5] > 0) released |= previousMove & Move.Jump;
+        if (sensors[5] > 0 || sensors[6] > 0 || sensors[7] > 0) released |= previousMove & Move.Jump;
         released |= previousMove & Move.Dash;
         return move & ~released;
     }
@@ -670,34 +755,70 @@ public sealed class FlyModule : EverestModule {
         sensors[17] = Math.Clamp((bounds.Bottom - player.Y) / 50 - 1, -1, 1);
     }
 
-    private void SetPrior(Player player, Vector2 delta) {
+    private void SetPrior(Player player, Vector2 delta, bool recovering) {
         bool right = delta.X >= 0;
-        bool obstacle = sensors[right ? 7 : 6] > 0 || sensors[right ? 14 : 13] > 0;
+        bool wall = sensors[right ? 7 : 6] > 0;
+        bool obstacle = wall || sensors[right ? 14 : 13] > 0;
         bool gap = sensors[right ? 11 : 10] < 0;
         Move forward = right ? Move.Right : Move.Left;
         for (int i = 0; i < prior.Length; i++) {
             Move candidate = Training.Actions[i];
             if (SpeedMoves.IsTechnique(candidate)) {
                 bool testing = testTechnique == SpeedMoves.Kind(candidate);
-                bool available = (testing || techniquesEnabled && frames >= nextTechniqueFrame) && SpeedMoves.CanStart(candidate, player);
+                bool available = (testing || techniquesEnabled && training!.ClearedCurrentRoom && !recovering && frames >= nextTechniqueFrame) &&
+                    SpeedMoves.CanStart(candidate, player);
                 prior[i] = !available ? float.NegativeInfinity
                     : testing ? 100 + (SpeedMoves.Direction(candidate) == forward ? 4 : 0)
                     : SpeedMoves.Direction(candidate) == forward ? -.6f : -1.45f;
                 continue;
             }
             float value = 0;
+            bool dash = candidate.HasFlag(Move.Dash);
+            bool jump = candidate.HasFlag(Move.Jump);
+            bool grab = candidate.HasFlag(Move.Grab);
+            Vector2 heading = new Vector2((candidate.HasFlag(Move.Right) ? 1 : 0) - (candidate.HasFlag(Move.Left) ? 1 : 0),
+                (candidate.HasFlag(Move.Down) ? 1 : 0) - (candidate.HasFlag(Move.Up) ? 1 : 0));
+            if (dash && DashBlocked(player, heading)) {
+                prior[i] = float.NegativeInfinity;
+                continue;
+            }
             if (candidate.HasFlag(forward)) value += .9f;
-            if (candidate == forward && !obstacle && !gap && delta.Y > -20)
+            if (candidate == forward && !obstacle && !gap && delta.Y > -12 && MathF.Abs(delta.X) >= 6)
                 value += move == forward ? 3.4f : 2.25f;
             if (candidate.HasFlag(right ? Move.Left : Move.Right)) value -= .6f;
-            if (candidate.HasFlag(Move.Jump)) value += obstacle || (gap && sensors[5] > 0) ? .9f : .05f;
-            if (candidate.HasFlag(Move.Grab)) value += obstacle ? .70f : -.3f;
-            if (candidate.HasFlag(Move.Up)) value += delta.Y < -18 ? .70f : -.24f;
-            if (candidate.HasFlag(Move.Down)) value += delta.Y > 45 ? .30f : -.55f;
-            if (candidate.HasFlag(Move.Dash)) value += gap && sensors[3] > .25f ? .3f : -.65f;
+            if (jump) value += obstacle || (gap && sensors[5] > 0) ? .9f : .05f;
+            if (grab) value += obstacle ? .70f : -.3f;
+            if (candidate.HasFlag(Move.Up)) value += delta.Y < -12 ? .85f : -.24f;
+            if (candidate.HasFlag(Move.Down)) value += delta.Y > 12 ? .35f : -.55f;
+            if (dash) value += gap && sensors[3] > .25f ? .3f : -.65f;
+            if (obstacle && candidate == forward) value -= 2.7f;
+            if (wall && grab && candidate.HasFlag(forward) && delta.Y < -4) value += 1.9f;
+            if (recovering && candidate == move && !grab) value -= 2.1f;
+            if (recovering && obstacle && dash && heading.Y != 0 && (delta.Y < 0) == (heading.Y < 0)) value += .55f;
+            if (recovering && jump && !candidate.HasFlag(forward) && obstacle) value += 1.3f;
             if (candidate == Move.None) value -= .36f;
+            if (platforms.Target is { } plan) {
+                if (plan.Wait == 0 && MatchesLanding(candidate, player, plan)) value += 3.4f;
+                else if (plan.Wait > 0 && candidate == Move.None) value += 2.5f;
+            }
             prior[i] = value;
         }
+    }
+
+    private static bool MatchesLanding(Move candidate, Player player, PlatformVision.Landing plan) {
+        if (candidate == Move.Jump) return MathF.Abs(plan.Target.X - player.CenterX) <= MathF.Max(8, plan.Platform.Width * .35f);
+        return candidate == (plan.Target.X >= player.CenterX ? Move.Right | Move.Jump : Move.Left | Move.Jump);
+    }
+
+    private static bool DashBlocked(Player player, Vector2 heading) {
+        // A dash may break a moving block. Test only permanent tiles and spikes in its first few frames.
+        if (heading == Vector2.Zero) return true;
+        heading.Normalize();
+        for (int distance = 4; distance <= 18; distance += 3) {
+            Vector2 point = player.Position + heading * distance;
+            if (player.CollideCheck<SolidTiles>(point) || player.CollideCheck<Spikes>(point)) return true;
+        }
+        return false;
     }
 
     private long PackCell(Player p, int state) {
@@ -769,7 +890,8 @@ public sealed class FlyModule : EverestModule {
             RoomPractice? run = owner.practice;
             ChapterPractice? chapterRun = owner.chapterPractice;
             bool timed = run != null || chapterRun != null;
-            int height = 255 + (timed ? 29 : 0);
+            bool showPlatform = owner.platforms.Visible || owner.platforms.HasCommitment || owner.platforms.Landings > 0;
+            int height = 255 + (timed ? 29 : 0) + (showPlatform ? 24 : 0);
             var mint = new Color(149, 240, 183);
             Draw.Rect(left, top, width, height, new Color(10, 20, 27) * .92f);
             Draw.Rect(left, top, 4, height, mint);
@@ -799,10 +921,15 @@ public sealed class FlyModule : EverestModule {
             }
             int brainY = top + (timed ? 150 : 121);
             Text($"BRAIN   {network.ActiveNeurons}/{network.Neurons} ACTIVE   {network.Spikes} SPIKES", left + 17, brainY, .47f, mint);
-            string tech = owner.techniquesEnabled ? owner.speedMoves.Last?.ToString().ToUpperInvariant() ?? "ON" : "OFF";
+            string tech = !owner.techniquesEnabled ? "OFF" : !learner.ClearedCurrentRoom ? "AFTER CLEAR" : owner.speedMoves.Last?.ToString().ToUpperInvariant() ?? "ON";
             Text($"TECH {tech}   BOOSTS {owner.speedMoves.Landed}   CTRL+T", left + 17, brainY + 24, .45f, mint);
             string memory = owner.saveFailed ? "SAVE ERROR" : $"MEMORY {learner.ArchivedCells}   SHARED {learner.SharedUpdates}";
             Text(memory, left + 17, brainY + 48, .45f, owner.saveFailed ? Color.OrangeRed : Color.White);
+            if (showPlatform) {
+                string status = owner.platforms.HasCommitment ? "IN FLIGHT" : owner.platforms.Target is { } plan
+                    ? plan.Wait > 0 ? "WAIT" : "JUMP WINDOW" : "TRACKING";
+                Text($"PLATFORM {status}   LANDED {owner.platforms.Landings}", left + 17, brainY + 72, .45f, mint);
+            }
             int chartX = left + 17, chartY = top + height - 14;
             Draw.Rect(chartX, chartY - 40, 504, 40, new Color(27, 46, 51));
             int peak = 1;
@@ -818,5 +945,28 @@ public sealed class FlyModule : EverestModule {
             ActiveFont.Draw(text, new Vector2(x, y), Vector2.Zero, new Vector2(scale), color);
 
         private static string FormatTime(int frames) => frames == 0 ? "--" : FormattableString.Invariant($"{frames / 60f:F2}s");
+    }
+
+    private sealed class ProgressMarkers(FlyModule owner) : Entity {
+        public override void Added(Scene scene) {
+            base.Added(scene);
+            Tag = Tags.Global | Tags.TransitionUpdate;
+            Depth = -100010;
+        }
+
+        public override void Render() {
+            if (owner.training is not { } learner || Scene is not Level level || level.Session.Level != owner.room) return;
+            if (learner.GetBestPoint(owner.room) is { } best) {
+                Vector2 point = new(best.X, best.Y);
+                Draw.Circle(point, 3, Color.Gold, 8);
+                Draw.Line(point - new Vector2(0, 4), point - new Vector2(0, 12), Color.Gold);
+                Draw.Rect(point.X, point.Y - 12, 5, 3, Color.Gold);
+            }
+            if (owner.platforms.Target is { } plan) {
+                Color blue = plan.Wait > 0 ? Color.LightSkyBlue * .6f : Color.LightSkyBlue;
+                Draw.Line(plan.Target - new Vector2(5, 1), plan.Target + new Vector2(5, -1), blue);
+                Draw.Line(plan.Target - new Vector2(0, 4), plan.Target + new Vector2(0, 2), blue);
+            }
+        }
     }
 }

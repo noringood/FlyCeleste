@@ -1,5 +1,5 @@
 - Name: FlyCeleste
-  Version: 0.3.2
+  Version: 0.3.4
   DLL: FlyCeleste.dll
   Dependencies:
     - Name: Everest

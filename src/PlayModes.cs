@@ -28,14 +28,16 @@ internal sealed class RoomPractice {
     internal string ProgressFile(string root) => Path.Combine(root, "rooms",
         $"room-{Uri.EscapeDataString(Area.SID)}-{Area.Mode}-{Uri.EscapeDataString(Name)}.json");
 
-    internal LevelLoader NewAttempt() {
+    internal Session RestartSession() {
         using var stream = new MemoryStream(initialSession, writable: false);
         var session = (Session)SessionSerializer.Deserialize(stream)!;
         session.RespawnPoint = checkpoint;
         Frames = 0;
         Result = null;
-        return new LevelLoader(session, checkpoint);
+        return session;
     }
+
+    internal LevelLoader NewAttempt() => new(RestartSession(), checkpoint);
 }
 
 internal sealed class ChapterPractice(AreaKey area) {

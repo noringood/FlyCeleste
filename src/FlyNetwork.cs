@@ -4,7 +4,8 @@ using System.IO;
 namespace FlyCeleste;
 
 internal sealed class FlyNetwork {
-    internal const int Sensors = 18;
+    internal const int TerrainSensors = 18;
+    internal const int Sensors = TerrainSensors + 6;
     internal const int Features = 65;
     private const int Stimulated = 96;
     private readonly int count;
@@ -50,11 +51,14 @@ internal sealed class FlyNetwork {
         for (int i = 0; i < count; i++) permutation[i] = i;
         random.Shuffle(permutation);
         encoder = new float[count, Sensors + 1];
+        var platformRandom = new Random(784);
         for (int i = 0; i < Stimulated; i++) {
             int neuron = permutation[i];
             encoder[neuron, Sensors] = 8 + random.NextSingle() * 10;
-            for (int sensor = 0; sensor < Sensors; sensor++)
+            for (int sensor = 0; sensor < TerrainSensors; sensor++)
                 encoder[neuron, sensor] = (random.NextSingle() - 0.5f) * 8;
+            for (int sensor = TerrainSensors; sensor < Sensors; sensor++)
+                encoder[neuron, sensor] = (platformRandom.NextSingle() - 0.5f) * 3;
         }
         for (int i = 0; i < outputs.Length; i++) outputs[i] = permutation[i + Stimulated];
     }

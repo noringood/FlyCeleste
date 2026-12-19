@@ -15,10 +15,12 @@ internal sealed class RoomMemory {
     public Dictionary<string, byte[]> Routes { get; set; } = new(StringComparer.Ordinal);
     public Dictionary<string, RoomTimes> Times { get; set; } = new(StringComparer.Ordinal);
     public Dictionary<string, ExplorationMemory> Exploration { get; set; } = new(StringComparer.Ordinal);
+    public RoomPoint? BestPoint { get; set; }
     public int Attempts { get; set; }
 }
 
 internal sealed record Visit(byte[] Path, float Distance, float Height, int Seen);
+internal sealed record RoomPoint(float X, float Y, float Distance);
 
 internal sealed class ExplorationMemory {
     public Dictionary<long, Visit> Cells { get; set; } = [];
@@ -86,11 +88,13 @@ internal sealed class Training {
     private readonly HashSet<(string Room, string Spawn)> started = [];
     private readonly List<byte> path = [];
     private readonly Queue<Decision> trace = new(TraceLength);
+    private readonly Dictionary<(long Cell, int Action), int> blockedActions = [];
     private Decision? lastDecision;
+    private long lastCell;
     private float lastDistance;
     private byte[] prefix = [];
     private bool knownRoute;
-    private RoomMemory? memory;
+    private RoomMemory? memory, currentRoom;
     private ExplorationMemory? exploration;
     internal int Steps => path.Count;
     internal bool Active => memory != null;
@@ -115,6 +119,7 @@ internal sealed class Training {
     internal int ArchivedCells => exploration?.Cells.Count ?? 0;
     internal int ReplaySteps { get; private set; }
     internal long SharedUpdates => skills.Updates;
+    internal bool ClearedCurrentRoom => memory?.Routes.Count > 0;
 
     internal Training(string file, int seed, bool timed = false, string? seedFile = null, SharedSkills? sharedSkills = null) {
         random = new Random(seed);
@@ -153,7 +158,9 @@ internal sealed class Training {
     }
 
     internal void Begin(string room, string spawn, bool exploreKnown = true) {
-        if (!Rooms.TryGetValue(room, out memory)) Rooms[room] = memory = new RoomMemory();
+        if (!Rooms.TryGetValue(room, out RoomMemory? nextRoom)) Rooms[room] = nextRoom = new RoomMemory();
+        if (currentRoom != nextRoom) blockedActions.Clear();
+        memory = currentRoom = nextRoom;
         if (!memory.Exploration.TryGetValue(spawn, out exploration)) memory.Exploration[spawn] = exploration = new ExplorationMemory();
         bool firstAttempt = started.Add((room, spawn));
         path.Clear();
@@ -194,8 +201,30 @@ internal sealed class Training {
     internal RoomTimes? GetTimes(string room, string spawn) =>
         Rooms.TryGetValue(room, out RoomMemory? saved) ? saved.Times.GetValueOrDefault(spawn) : null;
 
+    internal RoomPoint? GetBestPoint(string room) => Rooms.GetValueOrDefault(room)?.BestPoint;
+
+    internal void RecordPosition(float x, float y, float distance) {
+        if (memory != null && (memory.BestPoint == null || distance + .2f < memory.BestPoint.Distance))
+            memory.BestPoint = new RoomPoint(x, y, distance);
+    }
+
     internal static float TimeBonus(int frames, float referenceFrames = 240) =>
         4 * (referenceFrames / (referenceFrames + frames));
+
+    internal void Replan() {
+        prefix = [];
+        ReplaySteps = 0;
+        if (lastDecision != null) UpdateValue(lastDecision, -.16f, transferRate: 0);
+        DiscardDeadEnd();
+    }
+
+    internal void RegisterBlockedAction() {
+        if (lastDecision == null) return;
+        if (blockedActions.Count >= 4096) blockedActions.Clear();
+        var key = (lastCell, lastDecision.Action);
+        blockedActions[key] = Math.Min(4, blockedActions.GetValueOrDefault(key) + 1);
+        if (ReplaySteps > 0) Replan();
+    }
 
     internal Move Decide(float[] features, long cell, float distance, float height, float[] prior, bool canDash) {
         RoomMemory room = memory!;
@@ -219,7 +248,8 @@ internal sealed class Training {
                 values[action] = -1000;
                 continue;
             }
-            values[action] = ActionValue(room.Weights, action, features) + transfer * ActionValue(skills.Weights, action, features);
+            float blockage = blockedActions.GetValueOrDefault((cell, action)) * 1.6f;
+            values[action] = ActionValue(room.Weights, action, features) + transfer * ActionValue(skills.Weights, action, features) - blockage;
             maximum = Math.Max(maximum, values[action]);
         }
         if (lastDecision != null) {
@@ -230,7 +260,7 @@ internal sealed class Training {
         }
 
         int chosen;
-        if (path.Count < prefix.Length && !float.IsNegativeInfinity(prior[prefix[path.Count]])) chosen = prefix[path.Count];
+        if (path.Count < prefix.Length && values[prefix[path.Count]] > -1000) chosen = prefix[path.Count];
         else {
             prefix = [];
             ReplaySteps = 0;
@@ -244,13 +274,14 @@ internal sealed class Training {
                 if (values[action] <= -1000) continue;
                 if (action >= OriginalActionCount && !tryTechnique && prior[action] < 100) continue;
                 double noise = -Math.Log(-Math.Log(Math.Max(1e-12, random.NextDouble())));
-                double score = Math.Clamp(values[action], -2, 2) + prior[action] + noise * temperature;
+                double score = Math.Clamp(values[action], -7, 2) + prior[action] + noise * temperature;
                 if (score <= best) continue;
                 chosen = action;
                 best = score;
             }
         }
         lastDecision = new Decision(features, chosen);
+        lastCell = cell;
         if (trace.Count == TraceLength) trace.Dequeue();
         trace.Enqueue(lastDecision);
         lastDistance = distance;
@@ -297,17 +328,21 @@ internal sealed class Training {
                 progress.Deaths++;
             }
             if (knownRoute) exploration!.RouteFailures++;
-            Dictionary<long, Visit> archive = exploration!.Cells;
-            int first = Math.Max(1, path.Count - 6);
-            foreach (long cell in archive.Where(entry => entry.Value.Path.Length >= first &&
-                 entry.Value.Path.Length <= path.Count && entry.Value.Path.SequenceEqual(path.Take(entry.Value.Path.Length)))
-                 .Select(entry => entry.Key).ToArray())
-                archive.Remove(cell);
+            DiscardDeadEnd();
         }
         lastDecision = null;
         trace.Clear();
         memory = null;
         return true;
+    }
+
+    private void DiscardDeadEnd() {
+        Dictionary<long, Visit> archive = exploration!.Cells;
+        int first = Math.Max(1, path.Count - 6);
+        foreach (long cell in archive.Where(entry => entry.Value.Path.Length >= first &&
+             entry.Value.Path.Length <= path.Count && entry.Value.Path.SequenceEqual(path.Take(entry.Value.Path.Length)))
+             .Select(entry => entry.Key).ToArray())
+            archive.Remove(cell);
     }
 
     private static float VisitPriority(Visit visit) => visit.Distance - visit.Height * .10f + Math.Min(visit.Seen, 100) * .45f;
@@ -339,7 +374,7 @@ internal sealed class Training {
             skills.Weights[offset + i] = Math.Clamp(skills.Weights[offset + i] + change * transferRate, -4, 4);
         }
         Updates++;
-        skills.Updates++;
+        if (transferRate != 0) skills.Updates++;
     }
 
     internal void Save(string file) => WriteProgress(file, progress);
